@@ -4,8 +4,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 NAMESPACE_PATTERN = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 STORAGE_SIZE_PATTERN = re.compile(r"[1-9][0-9]*(?:Mi|Gi|Ti)\Z")
@@ -41,6 +42,13 @@ class Settings:
     autoscaling_low_samples: int = 10
     autoscaling_cooldown_seconds: int = 300
     autoscaling_interval_seconds: int = 30
+    keycloak_issuer_url: str = ""
+    keycloak_audience: str = "db-as-saas-api"
+    keycloak_admin_username: str = ""
+    keycloak_admin_password: str = ""
+    keycloak_admin_realm: str = "master"
+    keycloak_admin_client_id: str = "admin-cli"
+    cors_allowed_origins: tuple[str, ...] = ("http://localhost:5173",)
 
     def __post_init__(self) -> None:
         if not NAMESPACE_PATTERN.fullmatch(self.kubernetes_namespace):
@@ -83,6 +91,30 @@ class Settings:
                 raise ValueError(
                     "POSTGRES_IMAGE_MAP images must be pinned by a SHA-256 digest."
                 )
+        if self.keycloak_issuer_url:
+            issuer = urlparse(self.keycloak_issuer_url)
+            if issuer.scheme not in {"http", "https"} or not issuer.netloc:
+                raise ValueError("KEYCLOAK_ISSUER_URL must be an absolute HTTP(S) URL.")
+            if issuer.scheme == "http" and issuer.hostname not in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }:
+                raise ValueError(
+                    "KEYCLOAK_ISSUER_URL must use HTTPS except for local development."
+                )
+        if not self.keycloak_audience.strip():
+            raise ValueError("KEYCLOAK_AUDIENCE must not be empty.")
+        parsed_origins = [urlparse(origin) for origin in self.cors_allowed_origins]
+        if not self.cors_allowed_origins or any(
+            origin.scheme not in {"http", "https"}
+            or not origin.netloc
+            or origin.path
+            or origin.query
+            or origin.fragment
+            for origin in parsed_origins
+        ):
+            raise ValueError("CORS_ALLOWED_ORIGINS must contain HTTP(S) origins.")
 
     def postgres_image(self, version: str) -> str:
         image = self.postgres_image_map.get(version)
@@ -96,6 +128,11 @@ class Settings:
     def from_env(cls) -> "Settings":
         project_env = Path(__file__).resolve().parents[2] / ".env"
         load_dotenv(project_env, override=False)
+        keycloak_issuer_url = os.getenv("KEYCLOAK_ISSUER_URL", "").strip()
+        if not keycloak_issuer_url:
+            keycloak_issuer_url = str(
+                dotenv_values(project_env).get("KEYCLOAK_ISSUER_URL", "")
+            ).strip()
         namespace = os.getenv("KUBERNETES_NAMESPACE", "db-as-saas")
         supported_versions = frozenset(
             item.strip()
@@ -148,5 +185,26 @@ class Settings:
             ),
             autoscaling_interval_seconds=int(
                 os.getenv("AUTOSCALING_INTERVAL_SECONDS", "30")
+            ),
+            keycloak_issuer_url=keycloak_issuer_url.rstrip("/"),
+            keycloak_audience=os.getenv(
+                "KEYCLOAK_AUDIENCE", "db-as-saas-api"
+            ).strip(),
+            keycloak_admin_username=os.getenv(
+                "KEYCLOAK_ADMIN_USERNAME", ""
+            ).strip(),
+            keycloak_admin_password=os.getenv("KEYCLOAK_ADMIN_PASSWORD", ""),
+            keycloak_admin_realm=os.getenv(
+                "KEYCLOAK_ADMIN_REALM", "master"
+            ).strip(),
+            keycloak_admin_client_id=os.getenv(
+                "KEYCLOAK_ADMIN_CLIENT_ID", "admin-cli"
+            ).strip(),
+            cors_allowed_origins=tuple(
+                origin.strip()
+                for origin in os.getenv(
+                    "CORS_ALLOWED_ORIGINS", "http://localhost:5173"
+                ).split(",")
+                if origin.strip()
             ),
         )

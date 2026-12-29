@@ -14,6 +14,10 @@ class TenantAlreadyExistsError(Exception):
     pass
 
 
+class TenantOwnerAlreadyAssignedError(Exception):
+    pass
+
+
 class DatabaseAlreadyExistsError(Exception):
     pass
 
@@ -41,6 +45,48 @@ class MetadataStore:
             )
             connection.execute(
                 """
+                CREATE TABLE IF NOT EXISTS tenant_memberships (
+                    keycloak_subject VARCHAR(255) UNIQUE,
+                    user_email VARCHAR(320) UNIQUE,
+                    keycloak_username VARCHAR(255),
+                    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                    role VARCHAR(30) NOT NULL DEFAULT 'tenant_owner',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS teams (
+                    id UUID PRIMARY KEY,
+                    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                    name VARCHAR(100) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (tenant_id, name)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS team_memberships (
+                    keycloak_subject VARCHAR(255) PRIMARY KEY,
+                    keycloak_username VARCHAR(255) NOT NULL,
+                    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+                    team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                    role VARCHAR(30) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                "ALTER TABLE tenant_memberships "
+                "ADD COLUMN IF NOT EXISTS keycloak_username VARCHAR(255)"
+            )
+            connection.execute(
+                "ALTER TABLE tenant_memberships ALTER COLUMN user_email DROP NOT NULL"
+            )
+            connection.execute(
+                """
                 CREATE TABLE IF NOT EXISTS provisioned_clusters (
                     id UUID PRIMARY KEY,
                     tenant_id UUID NOT NULL REFERENCES tenants(id),
@@ -59,6 +105,10 @@ class MetadataStore:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
+            )
+            connection.execute(
+                "ALTER TABLE provisioned_clusters "
+                "ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id)"
             )
             connection.execute(
                 """
@@ -131,6 +181,10 @@ class MetadataStore:
                 """
             )
             connection.execute(
+                "ALTER TABLE provisioned_databases "
+                "ADD COLUMN IF NOT EXISTS team_id UUID REFERENCES teams(id)"
+            )
+            connection.execute(
                 """
                 INSERT INTO provisioned_databases (id, tenant_id, cluster_id, name, status)
                 SELECT md5(id::text || ':initial-database')::uuid,
@@ -158,27 +212,126 @@ class MetadataStore:
         return row["namespace"] if row else "db-as-saas"
 
     def create_tenant(
-        self, tenant_id: UUID, name: str, namespace: str, api_key_hash: str
+        self,
+        tenant_id: UUID,
+        name: str,
+        namespace: str,
+        api_key_hash: str | None,
+        owner_email: str | None = None,
+        keycloak_subject: str | None = None,
+        keycloak_username: str | None = None,
+        role: str = "tenant_owner",
     ) -> dict[str, Any]:
         try:
             with self._connect() as connection:
-                row = connection.execute(
-                    """
-                    INSERT INTO tenants (id, name, namespace, api_key_hash)
-                    VALUES (%s, %s, %s, %s)
-                    RETURNING id, name, namespace, created_at AS "createdAt"
-                    """,
-                    (tenant_id, name, namespace, api_key_hash),
-                ).fetchone()
+                with connection.transaction():
+                    row = connection.execute(
+                        """
+                        INSERT INTO tenants (id, name, namespace, api_key_hash)
+                        VALUES (%s, %s, %s, %s)
+                        RETURNING id, name, namespace, created_at AS "createdAt"
+                        """,
+                        (tenant_id, name, namespace, api_key_hash),
+                    ).fetchone()
+                    if keycloak_subject:
+                        connection.execute(
+                            """
+                            INSERT INTO tenant_memberships
+                                (keycloak_subject, keycloak_username, tenant_id, role)
+                            VALUES (%s, %s, %s, %s)
+                            """,
+                            (keycloak_subject, keycloak_username, tenant_id, role),
+                        )
+                    elif owner_email:
+                        connection.execute(
+                            """
+                            INSERT INTO tenant_memberships
+                                (user_email, tenant_id, role)
+                            VALUES (%s, %s, %s)
+                            """,
+                            (owner_email, tenant_id, role),
+                        )
             return row
         except psycopg.errors.UniqueViolation as exc:
+            if (
+                owner_email
+                and exc.diag.constraint_name == "tenant_memberships_user_email_key"
+            ):
+                raise TenantOwnerAlreadyAssignedError(owner_email) from exc
             raise TenantAlreadyExistsError(name) from exc
+
+    def create_team(
+        self, team_id: UUID, tenant_id: UUID, name: str
+    ) -> dict[str, Any]:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                INSERT INTO teams (id, tenant_id, name)
+                VALUES (%s, %s, %s)
+                RETURNING id, tenant_id AS "tenantId", name,
+                          created_at AS "createdAt"
+                """,
+                (team_id, tenant_id, name),
+            ).fetchone()
+
+    def create_team_membership(
+        self,
+        subject: str,
+        username: str,
+        tenant_id: UUID,
+        team_id: UUID,
+        role: str,
+    ) -> None:
+        with self._connect() as connection:
+            with connection.transaction():
+                connection.execute(
+                    """
+                    INSERT INTO tenant_memberships
+                        (keycloak_subject, keycloak_username, tenant_id, role)
+                    VALUES (%s, %s, %s, 'tenant_member')
+                    ON CONFLICT (keycloak_subject) DO NOTHING
+                    """,
+                    (subject, username, tenant_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO team_memberships
+                        (keycloak_subject, keycloak_username, tenant_id, team_id, role)
+                    SELECT %s, %s, %s, teams.id, %s
+                    FROM teams
+                    WHERE teams.id = %s AND teams.tenant_id = %s
+                    RETURNING keycloak_subject
+                    """,
+                    (subject, username, tenant_id, role, team_id, tenant_id),
+                ).fetchone()
+                if connection.execute(
+                    """
+                    SELECT 1 FROM team_memberships
+                    WHERE keycloak_subject = %s
+                    """,
+                    (subject,),
+                ).fetchone() is None:
+                    raise ValueError("Team does not belong to the tenant.")
+
+    def list_teams(self, tenant_id: UUID) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            return connection.execute(
+                """
+                SELECT id, tenant_id AS "tenantId", name,
+                       created_at AS "createdAt"
+                FROM teams
+                WHERE tenant_id = %s
+                  AND (%s IS NULL OR team_id = %s)
+                ORDER BY created_at
+                """,
+                (tenant_id, team_id, team_id),
+            ).fetchall()
 
     def get_tenant_by_api_key_hash(self, api_key_hash: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             return connection.execute(
                 """
-                SELECT id, name, namespace
+                SELECT id, name, namespace, 'tenant_member' AS role
                 FROM tenants
                 WHERE api_key_hash = %s AND is_active = TRUE
                 """,
@@ -189,11 +342,93 @@ class MetadataStore:
         with self._connect() as connection:
             return connection.execute(
                 """
-                SELECT id, name, namespace, is_active AS "isActive", created_at AS "createdAt"
+                SELECT id, name, namespace, is_active AS "isActive",
+                       created_at AS "createdAt",
+                       (SELECT COUNT(*)
+                        FROM provisioned_clusters AS cluster
+                        WHERE cluster.tenant_id = tenants.id) AS "instanceCount",
+                       (SELECT COUNT(*)
+                        FROM provisioned_databases AS database
+                        WHERE database.tenant_id = tenants.id) AS "databaseCount",
+                       (SELECT COALESCE(SUM(
+                            CASE WHEN cluster.availability_mode = 'HA' THEN 3 ELSE 1 END
+                        ), 0)
+                        FROM provisioned_clusters AS cluster
+                        WHERE cluster.tenant_id = tenants.id) AS "storagePodCount",
+                       (SELECT membership.user_email
+                        FROM tenant_memberships AS membership
+                        WHERE membership.tenant_id = tenants.id
+                          AND membership.role = 'tenant_owner'
+                        ORDER BY membership.created_at
+                        LIMIT 1) AS "ownerEmail"
                 FROM tenants
-                ORDER BY created_at
+                ORDER BY tenants.created_at
                 """
             ).fetchall()
+
+    def get_tenant_by_oidc_identity(
+        self, subject: str, email: str | None, email_verified: bool
+    ) -> dict[str, Any] | None:
+        with self._connect() as connection:
+            with connection.transaction():
+                tenant = connection.execute(
+                    """
+                    SELECT tenant.id, tenant.name, tenant.namespace,
+                           COALESCE(team_membership.role, membership.role) AS role,
+                           team_membership.team_id AS "teamId"
+                    FROM tenant_memberships AS membership
+                    JOIN tenants AS tenant ON tenant.id = membership.tenant_id
+                    LEFT JOIN team_memberships AS team_membership
+                      ON team_membership.keycloak_subject = membership.keycloak_subject
+                    WHERE membership.keycloak_subject = %s
+                      AND tenant.is_active = TRUE
+                    """,
+                    (subject,),
+                ).fetchone()
+                if tenant:
+                    return tenant
+                if not email or not email_verified:
+                    return None
+
+                membership = connection.execute(
+                    """
+                    SELECT membership.keycloak_subject, membership.tenant_id
+                    FROM tenant_memberships AS membership
+                    JOIN tenants AS tenant ON tenant.id = membership.tenant_id
+                    WHERE membership.user_email = %s
+                      AND tenant.is_active = TRUE
+                    FOR UPDATE OF membership
+                    """,
+                    (email,),
+                ).fetchone()
+                if not membership:
+                    return None
+                if membership["keycloak_subject"] is None:
+                    connection.execute(
+                        """
+                        UPDATE tenant_memberships
+                        SET keycloak_subject = %s
+                        WHERE user_email = %s AND keycloak_subject IS NULL
+                        """,
+                        (subject, email),
+                    )
+                elif membership["keycloak_subject"] != subject:
+                    return None
+
+                return connection.execute(
+                    """
+                    SELECT tenant.id, tenant.name, tenant.namespace,
+                           COALESCE(team_membership.role, membership.role) AS role,
+                           team_membership.team_id AS "teamId"
+                    FROM tenant_memberships AS membership
+                    JOIN tenants AS tenant ON tenant.id = membership.tenant_id
+                    LEFT JOIN team_memberships AS team_membership
+                      ON team_membership.keycloak_subject = membership.keycloak_subject
+                    WHERE membership.keycloak_subject = %s
+                      AND tenant.is_active = TRUE
+                    """,
+                    (subject,),
+                ).fetchone()
 
     def rotate_tenant_api_key(self, tenant_id: UUID, api_key_hash: str) -> bool:
         with self._connect() as connection:
@@ -255,6 +490,7 @@ class MetadataStore:
         availability_mode: str,
         namespace: str,
         resource_name: str,
+        team_id: UUID | None = None,
     ) -> dict[str, Any]:
         try:
             with self._connect() as connection:
@@ -265,8 +501,9 @@ class MetadataStore:
                             (id, tenant_id, identifier, database_name, engine_version, node_size,
                              availability_mode,
                              namespace, stateful_set_name, service_name, secret_name,
+                             team_id,
                              provisioner_type, status)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'cloudnativepg', 'PENDING')
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'cloudnativepg', 'PENDING')
                         """,
                         (
                             cluster_id,
@@ -280,6 +517,7 @@ class MetadataStore:
                             resource_name,
                             f"{resource_name}-rw",
                             f"{resource_name}-credentials",
+                            team_id,
                         ),
                     )
                     connection.execute(
@@ -485,7 +723,10 @@ class MetadataStore:
                 }
 
     def get_operation(
-        self, operation_id: UUID, tenant_id: UUID
+        self,
+        operation_id: UUID,
+        tenant_id: UUID,
+        team_id: UUID | None = None,
     ) -> dict[str, Any] | None:
         with self._connect() as connection:
             return connection.execute(
@@ -499,11 +740,17 @@ class MetadataStore:
                 FROM provisioning_operations AS operation
                 JOIN provisioned_clusters AS cluster ON cluster.id = operation.cluster_id
                 WHERE operation.id = %s AND cluster.tenant_id = %s
+                  AND (%s IS NULL OR cluster.team_id = %s)
                 """,
-                (operation_id, tenant_id),
+                (operation_id, tenant_id, team_id, team_id),
             ).fetchone()
 
-    def get_cluster(self, cluster_id: UUID, tenant_id: UUID) -> dict[str, Any] | None:
+    def get_cluster(
+        self,
+        cluster_id: UUID,
+        tenant_id: UUID,
+        team_id: UUID | None = None,
+    ) -> dict[str, Any] | None:
         with self._connect() as connection:
             return connection.execute(
                 """
@@ -512,20 +759,25 @@ class MetadataStore:
                        database_name AS "databaseName", engine_version AS "engineVersion",
                        node_size AS "nodeSize", availability_mode AS "availabilityMode",
                        status, namespace,
+                       credentials_retrieved AS "credentialsRetrieved",
                        provisioner_type AS "provisionerType",
                        service_name AS "serviceName",
                        service_name || '.' || namespace || '.svc.cluster.local' AS host,
                        CASE WHEN provisioner_type = 'cloudnativepg'
                             THEN stateful_set_name || '-ro.' || namespace || '.svc.cluster.local'
                             ELSE NULL END AS "readHost",
+                       credentials_retrieved AS "credentialsRetrieved",
                        5432 AS port, created_at AS "createdAt"
                 FROM provisioned_clusters
                 WHERE id = %s AND tenant_id = %s
+                  AND (%s IS NULL OR team_id = %s)
                 """,
-                (cluster_id, tenant_id),
+                (cluster_id, tenant_id, team_id, team_id),
             ).fetchone()
 
-    def list_clusters(self, tenant_id: UUID) -> list[dict[str, Any]]:
+    def list_clusters(
+        self, tenant_id: UUID, team_id: UUID | None = None
+    ) -> list[dict[str, Any]]:
         with self._connect() as connection:
             return connection.execute(
                 """

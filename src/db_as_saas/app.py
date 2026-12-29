@@ -12,8 +12,18 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
+import psycopg
+from jwt.exceptions import (
+    InvalidTokenError,
+    PyJWKClientConnectionError,
+    PyJWKClientError,
+)
+from kubernetes.utils.quantity import parse_quantity
 from starlette import status
+from starlette.middleware.cors import CORSMiddleware
 
+from db_as_saas.auth import KeycloakTokenVerifier
+from db_as_saas.keycloak_admin import KeycloakAdminClient, KeycloakAdminError
 from db_as_saas.provisioner import (
     CredentialsSecretError,
     DatabaseAlreadyExistsError as ProvisionedDatabaseExistsError,
@@ -31,11 +41,13 @@ from db_as_saas.store import (
     DatabaseAlreadyExistsError,
     MetadataStore,
     TenantAlreadyExistsError,
+    TenantOwnerAlreadyAssignedError,
 )
 
 LOGGER = logging.getLogger(__name__)
 DATABASE_NAME_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 CLUSTER_IDENTIFIER_PATTERN = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+EMAIL_PATTERN = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+\Z")
 
 
 def tenant_namespace(tenant_name: str, tenant_id: UUID) -> str:
@@ -111,6 +123,7 @@ class InstanceCreateRequest(BaseModel):
     engineVersion: str | None = None
     databaseName: str | None = None
     availabilityMode: Literal["HA", "SINGLE"] = "HA"
+    teamId: UUID | None = None
 
     @field_validator("name")
     @classmethod
@@ -159,6 +172,9 @@ class DatabaseCreateRequest(BaseModel):
 
 class TenantCreateRequest(BaseModel):
     tenantName: str
+    ownerEmail: str | None = None
+    tenantAdminUsername: str | None = None
+    tenantAdminTemporaryPassword: str | None = None
 
     @field_validator("tenantName")
     @classmethod
@@ -167,6 +183,68 @@ class TenantCreateRequest(BaseModel):
         if not value or len(value) > 100:
             raise ValueError("Tenant name must be between 1 and 100 characters.")
         return value
+
+    @field_validator("ownerEmail")
+    @classmethod
+    def validate_owner_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        email = value.strip().lower()
+        if len(email) > 320 or not EMAIL_PATTERN.fullmatch(email):
+            raise ValueError("ownerEmail must be a valid email address.")
+        return email
+
+    @field_validator("tenantAdminUsername")
+    @classmethod
+    def validate_tenant_admin_username(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value or len(value) > 255:
+            raise ValueError("tenantAdminUsername is invalid.")
+        return value
+
+    @field_validator("tenantAdminTemporaryPassword")
+    @classmethod
+    def validate_tenant_admin_password(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value) < 8:
+            raise ValueError("tenantAdminTemporaryPassword must be at least 8 characters.")
+        return value
+
+
+class TeamCreateRequest(BaseModel):
+    teamName: str
+
+    @field_validator("teamName")
+    @classmethod
+    def validate_team_name(cls, value: str) -> str:
+        value = value.strip()
+        if not value or len(value) > 100:
+            raise ValueError("teamName must be between 1 and 100 characters.")
+        return value
+
+
+class TeamUserCreateRequest(BaseModel):
+    username: str
+    temporaryPassword: str
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        value = value.strip()
+        if not value or len(value) > 255:
+            raise ValueError("username is invalid.")
+        return value
+
+    @field_validator("temporaryPassword")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value) < 8:
+            raise ValueError("temporaryPassword must be at least 8 characters.")
+        return value
+
 
 
 class OperationRetryRequest(BaseModel):
@@ -250,49 +328,135 @@ def create_app(
         lifespan=lifespan,
     )
     application.state.metadata_store = metadata_store
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(app_settings.cors_allowed_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Admin-API-Key"],
+    )
+    token_verifier = (
+        KeycloakTokenVerifier(
+            app_settings.keycloak_issuer_url, app_settings.keycloak_audience
+        )
+        if app_settings.keycloak_issuer_url
+        else None
+    )
+    keycloak_admin = (
+        KeycloakAdminClient(
+            app_settings.keycloak_issuer_url,
+            app_settings.keycloak_admin_username,
+            app_settings.keycloak_admin_password,
+            app_settings.keycloak_admin_realm,
+            app_settings.keycloak_admin_client_id,
+        )
+        if app_settings.keycloak_issuer_url
+        and app_settings.keycloak_admin_username
+        and app_settings.keycloak_admin_password
+        else None
+    )
+
+    def verify_oidc_token(raw_token: str) -> dict[str, Any]:
+        if token_verifier is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Keycloak bearer-token authentication is not configured.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            return token_verifier.verify(raw_token)
+        except PyJWKClientConnectionError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Keycloak signing keys are unavailable.",
+            ) from exc
+        except (InvalidTokenError, PyJWKClientError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="The Keycloak access token is invalid or expired.",
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+
+    def bearer_token(authorization: str | None) -> str | None:
+        if not authorization:
+            return None
+        scheme, separator, credentials = authorization.partition(" ")
+        if separator and scheme.lower() == "bearer" and credentials.strip():
+            return credentials.strip()
+        return None
 
     def require_tenant(
         request: Request,
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        if not authorization or not authorization.startswith("Bearer "):
+        raw_token = bearer_token(authorization)
+        if raw_token is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="A valid tenant bearer token is required.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        raw_key = authorization.removeprefix("Bearer ").strip()
-        if not raw_key:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="A valid tenant bearer token is required.",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+        key_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
         tenant = request.app.state.metadata_store.get_tenant_by_api_key_hash(key_hash)
+        if tenant is not None:
+            return tenant
+
+        claims = verify_oidc_token(raw_token)
+        email = claims.get("email")
+        tenant = request.app.state.metadata_store.get_tenant_by_oidc_identity(
+            claims["sub"],
+            email.lower() if isinstance(email, str) else None,
+            claims.get("email_verified") is True,
+        )
         if tenant is None:
             raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="A valid tenant bearer token is required.",
-                headers={"WWW-Authenticate": "Bearer"},
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This Keycloak user is not assigned to a tenant.",
             )
         return tenant
 
-    def require_admin(x_admin_api_key: str | None = Header(default=None)) -> None:
+    def require_admin(
+        authorization: str | None = Header(default=None),
+        x_admin_api_key: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         configured_key = app_settings.admin_api_key
-        if not configured_key:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Tenant administration is disabled until ADMIN_API_KEY is configured.",
-            )
-        if not x_admin_api_key or not secrets.compare_digest(
-            x_admin_api_key, configured_key
-        ):
+        if x_admin_api_key:
+            if configured_key and secrets.compare_digest(
+                x_admin_api_key, configured_key
+            ):
+                return {"method": "api_key"}
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="A valid administrator API key is required.",
                 headers={"WWW-Authenticate": "ApiKey"},
             )
+        raw_token = bearer_token(authorization)
+        if raw_token:
+            claims = verify_oidc_token(raw_token)
+            realm_access = claims.get("realm_access")
+            roles = (
+                realm_access.get("roles", [])
+                if isinstance(realm_access, dict)
+                else []
+            )
+            if not isinstance(roles, list):
+                roles = []
+            if "platform-admin" not in roles:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="The Keycloak user does not have the platform-admin role.",
+                )
+            return {"method": "oidc", "subject": claims["sub"]}
+        if not configured_key and token_verifier is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Tenant administration requires ADMIN_API_KEY or Keycloak configuration.",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Administrator authentication is required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     @application.exception_handler(RequestValidationError)
     async def handle_invalid_request(
@@ -321,6 +485,15 @@ def create_app(
         _: Request, exception: TenantAlreadyExistsError
     ) -> JSONResponse:
         return problem(status.HTTP_409_CONFLICT, f"Tenant '{exception}' already exists.")
+
+    @application.exception_handler(TenantOwnerAlreadyAssignedError)
+    async def handle_duplicate_tenant_owner(
+        _: Request, exception: TenantOwnerAlreadyAssignedError
+    ) -> JSONResponse:
+        return problem(
+            status.HTTP_409_CONFLICT,
+            f"Keycloak email '{exception}' is already assigned to a tenant.",
+        )
 
     @application.exception_handler(KubernetesOperatorVersionConflict)
     async def handle_operator_version_conflict(
@@ -373,22 +546,155 @@ def create_app(
     def create_tenant(
         request: TenantCreateRequest,
         response: Response,
-        _: None = Depends(require_admin),
+        administrator: dict[str, Any] = Depends(require_admin),
     ) -> dict[str, Any]:
+        oidc_admin = administrator["method"] == "oidc"
+        if oidc_admin and (
+            not request.tenantAdminUsername
+            or not request.tenantAdminTemporaryPassword
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="tenantAdminUsername and tenantAdminTemporaryPassword are required.",
+            )
+        keycloak_subject = None
+        if oidc_admin:
+            if keycloak_admin is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Keycloak Admin API is not configured.",
+                )
+            try:
+                keycloak_subject = keycloak_admin.create_tenant_admin(
+                    request.tenantAdminUsername,
+                    request.tenantAdminTemporaryPassword,
+                )
+            except KeycloakAdminError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Keycloak user creation failed: {exc}",
+                ) from exc
         tenant_id = uuid4()
-        api_key = secrets.token_urlsafe(32)
-        tenant = metadata_store.create_tenant(
-            tenant_id=tenant_id,
-            name=request.tenantName,
-            namespace=tenant_namespace(request.tenantName, tenant_id),
-            api_key_hash=hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
-        )
+        api_key = secrets.token_urlsafe(32) if not oidc_admin else None
+        try:
+            tenant = metadata_store.create_tenant(
+                tenant_id=tenant_id,
+                name=request.tenantName,
+                namespace=tenant_namespace(request.tenantName, tenant_id),
+                api_key_hash=(
+                    hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+                    if api_key is not None
+                    else None
+                ),
+                owner_email=request.ownerEmail,
+                keycloak_subject=keycloak_subject,
+                keycloak_username=request.tenantAdminUsername,
+                role="tenant_admin" if keycloak_subject else "tenant_owner",
+            )
+        except (TenantAlreadyExistsError, TenantOwnerAlreadyAssignedError) as exc:
+            if keycloak_subject:
+                try:
+                    keycloak_admin.delete_user(keycloak_subject)
+                except KeycloakAdminError as cleanup_error:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=f"Tenant creation failed and Keycloak cleanup failed: {cleanup_error}",
+                    ) from cleanup_error
+            raise
+        except psycopg.Error as exc:
+            if keycloak_subject:
+                try:
+                    keycloak_admin.delete_user(keycloak_subject)
+                except KeycloakAdminError as cleanup_error:
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail=f"Tenant creation failed and Keycloak cleanup failed: {cleanup_error}",
+                    ) from cleanup_error
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Tenant creation failed.",
+            ) from exc
         response.headers["Cache-Control"] = "no-store"
-        return {**tenant, "apiKey": api_key}
+        result = {**tenant}
+        if request.ownerEmail:
+            result["ownerEmail"] = request.ownerEmail
+        if request.tenantAdminUsername:
+            result["tenantAdminUsername"] = request.tenantAdminUsername
+        if api_key is not None:
+            result["apiKey"] = api_key
+        return result
 
     @application.get("/v1/admin/tenants")
     def list_tenants(_: None = Depends(require_admin)) -> list[dict[str, Any]]:
-        return metadata_store.list_tenants()
+        storage_bytes = float(parse_quantity(app_settings.postgres_storage_size))
+        return [
+            {
+                **tenant,
+                "storageAllocatedBytes": int(
+                    tenant["storagePodCount"] * storage_bytes
+                ),
+            }
+            for tenant in metadata_store.list_tenants()
+        ]
+
+    @application.post("/v1/admin/teams", status_code=status.HTTP_201_CREATED)
+    def create_team(
+        request: TeamCreateRequest,
+        tenant: dict[str, Any] = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        if tenant["role"] != "tenant_admin":
+            raise HTTPException(status_code=403, detail="Tenant administrator role required.")
+        return metadata_store.create_team(uuid4(), tenant["id"], request.teamName)
+
+    @application.get("/v1/teams")
+    def list_teams(
+        tenant: dict[str, Any] = Depends(require_tenant),
+    ) -> list[dict[str, Any]]:
+        if tenant["role"] != "tenant_admin":
+            raise HTTPException(status_code=403, detail="Tenant administrator role required.")
+        return metadata_store.list_teams(tenant["id"])
+
+    @application.post("/v1/admin/teams/{team_id}/leads")
+    def create_team_lead(
+        team_id: UUID,
+        request: TeamUserCreateRequest,
+        tenant: dict[str, Any] = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        if tenant["role"] != "tenant_admin":
+            raise HTTPException(status_code=403, detail="Tenant administrator role required.")
+        if keycloak_admin is None:
+            raise HTTPException(status_code=503, detail="Keycloak Admin API is not configured.")
+        try:
+            subject = keycloak_admin.create_realm_user(
+                request.username, request.temporaryPassword, "team-lead"
+            )
+            metadata_store.create_team_membership(
+                subject, request.username, tenant["id"], team_id, "team_lead"
+            )
+        except KeycloakAdminError as exc:
+            raise HTTPException(status_code=502, detail=f"Keycloak user creation failed: {exc}") from exc
+        return {"username": request.username, "teamId": str(team_id), "role": "team_lead"}
+
+    @application.post("/v1/teams/{team_id}/members")
+    def create_team_member(
+        team_id: UUID,
+        request: TeamUserCreateRequest,
+        tenant: dict[str, Any] = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        if tenant["role"] != "team_lead" or tenant.get("teamId") != team_id:
+            raise HTTPException(status_code=403, detail="Team lead role required.")
+        if keycloak_admin is None:
+            raise HTTPException(status_code=503, detail="Keycloak Admin API is not configured.")
+        try:
+            subject = keycloak_admin.create_realm_user(
+                request.username, request.temporaryPassword, "team-member"
+            )
+            metadata_store.create_team_membership(
+                subject, request.username, tenant["id"], team_id, "team_member"
+            )
+        except KeycloakAdminError as exc:
+            raise HTTPException(status_code=502, detail=f"Keycloak user creation failed: {exc}") from exc
+        return {"username": request.username, "teamId": str(team_id), "role": "team_member"}
 
     @application.post(
         "/v1/admin/operations/{operation_id}/retry",
@@ -469,6 +775,7 @@ def create_app(
         tenant: dict[str, Any],
         response: Response,
         route_prefix: str,
+        team_id: UUID | None = None,
     ) -> dict[str, Any]:
         initial_database = database_name or "postgres"
         selected_version = engine_version or app_settings.postgres_default_version
@@ -501,6 +808,7 @@ def create_app(
             availability_mode=availability_mode,
             namespace=tenant["namespace"],
             resource_name=resource_name,
+            team_id=team_id,
         )
         result["operationUrl"] = f"{route_prefix}/operations/{operation_id}"
         response.headers["Location"] = result["operationUrl"]
@@ -523,6 +831,15 @@ def create_app(
         response: Response,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> dict[str, Any]:
+        role = tenant.get("role", "tenant_owner")
+        if role == "team_member":
+            raise HTTPException(status_code=403, detail="Team members cannot provision instances.")
+        if role == "tenant_admin":
+            if request.teamId is None:
+                raise HTTPException(status_code=400, detail="teamId is required for tenant administrators.")
+            team_id = request.teamId
+        else:
+            team_id = tenant.get("teamId")
         return submit_instance(
             request.name,
             request.nodeSize,
@@ -532,13 +849,29 @@ def create_app(
             tenant,
             response,
             "/v1",
+            team_id,
         )
 
     @application.get("/v1/instances")
     def list_instances(
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> list[dict[str, Any]]:
-        return metadata_store.list_clusters(tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        return metadata_store.list_clusters(tenant["id"], team_id)
+
+    @application.get("/v1/me")
+    def get_current_tenant(
+        tenant: dict[str, Any] = Depends(require_tenant),
+    ) -> dict[str, Any]:
+        result = {
+            "tenantId": tenant["id"],
+            "tenantName": tenant["name"],
+            "role": tenant.get("role", "tenant_member"),
+        }
+        if tenant.get("teamId") is not None:
+            result["teamId"] = tenant["teamId"]
+        return result
 
     @application.get("/v1/operations/{operation_id}")
     @application.get("/api/operations/{operation_id}", include_in_schema=False)
@@ -546,7 +879,11 @@ def create_app(
         operation_id: UUID,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> dict[str, Any]:
-        operation = metadata_store.get_operation(operation_id, tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        operation = metadata_store.get_operation(
+            operation_id, tenant["id"], team_id
+        )
         if operation is None:
             raise HTTPException(status_code=404, detail="Operation was not found.")
         return operation
@@ -557,7 +894,9 @@ def create_app(
         cluster_id: UUID,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> dict[str, Any]:
-        cluster = metadata_store.get_cluster(cluster_id, tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        cluster = metadata_store.get_cluster(cluster_id, tenant["id"], team_id)
         if cluster is None:
             raise HTTPException(status_code=404, detail="Instance was not found.")
         return cluster
@@ -571,7 +910,9 @@ def create_app(
         response: Response,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> dict[str, str]:
-        cluster = metadata_store.get_cluster(cluster_id, tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        cluster = metadata_store.get_cluster(cluster_id, tenant["id"], team_id)
         if cluster is None:
             raise HTTPException(status_code=404, detail="Instance was not found.")
         if cluster["status"] != "AVAILABLE":
@@ -599,7 +940,9 @@ def create_app(
         response: Response,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> dict[str, Any]:
-        instance = metadata_store.get_cluster(cluster_id, tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        instance = metadata_store.get_cluster(cluster_id, tenant["id"], team_id)
         if instance is None:
             raise HTTPException(status_code=404, detail="Instance was not found.")
         if instance["status"] != "AVAILABLE":
@@ -643,7 +986,9 @@ def create_app(
         cluster_id: UUID,
         tenant: dict[str, Any] = Depends(require_tenant),
     ) -> list[dict[str, Any]]:
-        instance = metadata_store.get_cluster(cluster_id, tenant["id"])
+        role = tenant.get("role", "tenant_owner")
+        team_id = None if role == "tenant_admin" else tenant.get("teamId")
+        instance = metadata_store.get_cluster(cluster_id, tenant["id"], team_id)
         if instance is None:
             raise HTTPException(status_code=404, detail="Instance was not found.")
         return metadata_store.list_databases(cluster_id, tenant["id"])

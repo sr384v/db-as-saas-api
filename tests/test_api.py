@@ -22,6 +22,8 @@ class FakeStore:
         self.last_create_values = None
         self.operation_status = "SUCCEEDED"
         self.availability_mode = "HA"
+        self.oidc_memberships = {}
+        self.owner_emails = {}
         self.api_key_hashes = {
             hashlib.sha256(b"test-api-key").hexdigest(): self.tenant_id,
             hashlib.sha256(b"other-api-key").hexdigest(): self.other_tenant_id,
@@ -66,14 +68,52 @@ class FakeStore:
             "operationUrl": f"/api/operations/{self.operation_id}",
         }
 
-    def create_tenant(self, tenant_id, name, namespace, api_key_hash):
-        self.api_key_hashes[api_key_hash] = tenant_id
-        return {
+    def create_tenant(
+        self,
+        tenant_id,
+        name,
+        namespace,
+        api_key_hash,
+        owner_email=None,
+        keycloak_subject=None,
+        keycloak_username=None,
+        role="tenant_owner",
+    ):
+        if api_key_hash:
+            self.api_key_hashes[api_key_hash] = tenant_id
+        if owner_email:
+            self.owner_emails[owner_email] = tenant_id
+        if keycloak_subject:
+            self.oidc_memberships[keycloak_subject] = tenant_id
+        tenant = {
             "id": tenant_id,
             "name": name,
             "namespace": namespace,
             "created_at": datetime.now(timezone.utc),
         }
+        return tenant
+
+    def get_tenant_by_oidc_identity(self, subject, email, email_verified):
+        tenant_id = self.oidc_memberships.get(subject)
+        if tenant_id is None and email and email_verified:
+            tenant_id = self.owner_emails.get(email)
+            if tenant_id is not None:
+                self.oidc_memberships[subject] = tenant_id
+        if tenant_id == self.tenant_id:
+            return {
+                "id": self.tenant_id,
+                "name": "Company A",
+                "namespace": self.namespace,
+                "role": "tenant_owner",
+            }
+        if tenant_id:
+            return {
+                "id": tenant_id,
+                "name": "Company C",
+                "namespace": "tenant-company-c-123456789abc",
+                "role": "tenant_owner",
+            }
+        return None
 
     def list_tenants(self):
         return []
@@ -89,7 +129,7 @@ class FakeStore:
         self.api_key_hashes[api_key_hash] = tenant_id
         return True
 
-    def get_operation(self, operation_id, tenant_id):
+    def get_operation(self, operation_id, tenant_id, team_id=None):
         if operation_id != self.operation_id or tenant_id != self.tenant_id:
             return None
         return {
@@ -122,7 +162,7 @@ class FakeStore:
             "retried": True,
         }
 
-    def get_cluster(self, cluster_id, tenant_id):
+    def get_cluster(self, cluster_id, tenant_id, team_id=None):
         if cluster_id != self.cluster_id or tenant_id != self.tenant_id:
             return None
         return {
@@ -157,7 +197,7 @@ class FakeStore:
         self.credentials_retrieved = True
         return True
 
-    def list_clusters(self, tenant_id):
+    def list_clusters(self, tenant_id, team_id=None):
         return [{"instanceId": self.cluster_id}] if tenant_id == self.tenant_id else []
 
     def create_database(self, database_id, tenant_id, cluster_id, name):
@@ -548,6 +588,212 @@ def test_admin_can_create_tenant_and_receives_api_key_once(client):
     assert response.json()["namespace"].startswith("tenant-company-c-")
     assert len(response.json()["namespace"]) <= 63
     assert len(response.json()["apiKey"]) >= 40
+
+
+def test_keycloak_admin_creates_tenant_without_returning_an_api_key(
+    monkeypatch,
+):
+    settings = Settings(
+        database_url="unused",
+        kubernetes_namespace="db-as-saas",
+        postgres_default_version="16",
+        postgres_supported_versions=frozenset({"16", "17"}),
+        postgres_storage_size="1Gi",
+        worker_interval_seconds=0.01,
+        provisioning_timeout_seconds=1,
+        keycloak_issuer_url="http://localhost:8081/realms/db-saas",
+        keycloak_admin_username="local-admin",
+        keycloak_admin_password="test-password",
+    )
+    store = FakeStore()
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakTokenVerifier.verify",
+        lambda _self, _token: {
+            "sub": "platform-admin-sub",
+            "realm_access": {"roles": ["platform-admin"]},
+        },
+    )
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakAdminClient.create_tenant_admin",
+        lambda _self, _username, _password: "tenant-admin-sub",
+    )
+    app = create_app(settings, store, FakeProvisioner(), start_worker=False)
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/v1/admin/tenants",
+            json={
+                "tenantName": "Company OIDC",
+                "tenantAdminUsername": "tenant-admin",
+                "tenantAdminTemporaryPassword": "temporary-password",
+            },
+            headers={"Authorization": "Bearer admin-access-token"},
+        )
+
+    assert response.status_code == 201
+    assert response.json()["tenantAdminUsername"] == "tenant-admin"
+    assert "apiKey" not in response.json()
+    assert str(store.oidc_memberships["tenant-admin-sub"]) == response.json()["id"]
+
+
+def test_keycloak_admin_must_assign_an_owner_email(monkeypatch):
+    settings = Settings(
+        database_url="unused",
+        kubernetes_namespace="db-as-saas",
+        postgres_default_version="16",
+        postgres_supported_versions=frozenset({"16", "17"}),
+        postgres_storage_size="1Gi",
+        worker_interval_seconds=0.01,
+        provisioning_timeout_seconds=1,
+        keycloak_issuer_url="http://localhost:8081/realms/db-saas",
+        keycloak_admin_username="local-admin",
+        keycloak_admin_password="test-password",
+    )
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakTokenVerifier.verify",
+        lambda _self, _token: {
+            "sub": "platform-admin-sub",
+            "realm_access": {"roles": ["platform-admin"]},
+        },
+    )
+    app = create_app(settings, FakeStore(), FakeProvisioner(), start_worker=False)
+    with TestClient(app) as test_client:
+        response = test_client.post(
+            "/v1/admin/tenants",
+            json={"tenantName": "Company without owner"},
+            headers={"Authorization": "Bearer admin-access-token"},
+        )
+
+    assert response.status_code == 422
+    assert "tenantAdminUsername" in response.json()["detail"]
+
+
+def test_keycloak_tenant_owner_is_bound_on_verified_email_first_login(
+    monkeypatch,
+):
+    settings = Settings(
+        database_url="unused",
+        kubernetes_namespace="db-as-saas",
+        postgres_default_version="16",
+        postgres_supported_versions=frozenset({"16", "17"}),
+        postgres_storage_size="1Gi",
+        worker_interval_seconds=0.01,
+        provisioning_timeout_seconds=1,
+        keycloak_issuer_url="http://localhost:8081/realms/db-saas",
+    )
+    store = FakeStore()
+    store.owner_emails["owner@example.com"] = store.tenant_id
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakTokenVerifier.verify",
+        lambda _self, _token: {
+            "sub": "tenant-owner-sub",
+            "email": "owner@example.com",
+            "email_verified": True,
+            "realm_access": {"roles": []},
+        },
+    )
+    app = create_app(settings, store, FakeProvisioner(), start_worker=False)
+    with TestClient(app) as test_client:
+        response = test_client.get(
+            "/v1/me", headers={"Authorization": "Bearer tenant-access-token"}
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "tenantId": str(store.tenant_id),
+        "tenantName": "Company A",
+        "role": "tenant_owner",
+    }
+    assert store.oidc_memberships["tenant-owner-sub"] == store.tenant_id
+
+
+def test_keycloak_user_without_verified_owner_email_has_no_tenant_access(monkeypatch):
+    settings = Settings(
+        database_url="unused",
+        kubernetes_namespace="db-as-saas",
+        postgres_default_version="16",
+        postgres_supported_versions=frozenset({"16", "17"}),
+        postgres_storage_size="1Gi",
+        worker_interval_seconds=0.01,
+        provisioning_timeout_seconds=1,
+        keycloak_issuer_url="http://localhost:8081/realms/db-saas",
+    )
+    store = FakeStore()
+    store.owner_emails["owner@example.com"] = store.tenant_id
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakTokenVerifier.verify",
+        lambda _self, _token: {
+            "sub": "tenant-owner-sub",
+            "email": "owner@example.com",
+            "email_verified": False,
+            "realm_access": {"roles": []},
+        },
+    )
+    app = create_app(settings, store, FakeProvisioner(), start_worker=False)
+    with TestClient(app) as test_client:
+        response = test_client.get(
+            "/v1/me", headers={"Authorization": "Bearer tenant-access-token"}
+        )
+
+    assert response.status_code == 403
+    assert "not assigned to a tenant" in response.json()["detail"]
+    assert not store.oidc_memberships
+
+
+def test_keycloak_user_without_platform_admin_role_cannot_list_tenants(monkeypatch):
+    settings = Settings(
+        database_url="unused",
+        kubernetes_namespace="db-as-saas",
+        postgres_default_version="16",
+        postgres_supported_versions=frozenset({"16", "17"}),
+        postgres_storage_size="1Gi",
+        worker_interval_seconds=0.01,
+        provisioning_timeout_seconds=1,
+        keycloak_issuer_url="http://localhost:8081/realms/db-saas",
+    )
+    monkeypatch.setattr(
+        "db_as_saas.app.KeycloakTokenVerifier.verify",
+        lambda _self, _token: {
+            "sub": "tenant-owner-sub",
+            "realm_access": {"roles": []},
+        },
+    )
+    app = create_app(settings, FakeStore(), FakeProvisioner(), start_worker=False)
+    with TestClient(app) as test_client:
+        response = test_client.get(
+            "/v1/admin/tenants",
+            headers={"Authorization": "Bearer tenant-access-token"},
+        )
+
+    assert response.status_code == 403
+
+
+def test_ui_cors_preflight_allows_configured_origin(client):
+    test_client, _ = client
+    response = test_client.options(
+        "/v1/instances",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_ui_cors_preflight_does_not_allow_unconfigured_origin(client):
+    test_client, _ = client
+    response = test_client.options(
+        "/v1/instances",
+        headers={
+            "Origin": "https://untrusted.example",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert "access-control-allow-origin" not in response.headers
 
 
 def test_tenant_namespace_slug_is_dns_safe_and_bounded():
