@@ -321,10 +321,9 @@ class MetadataStore:
                        created_at AS "createdAt"
                 FROM teams
                 WHERE tenant_id = %s
-                  AND (%s IS NULL OR team_id = %s)
                 ORDER BY created_at
                 """,
-                (tenant_id, team_id, team_id),
+                (tenant_id,),
             ).fetchall()
 
     def get_tenant_by_api_key_hash(self, api_key_hash: str) -> dict[str, Any] | None:
